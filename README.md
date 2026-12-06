@@ -1,246 +1,175 @@
-# Smart Bus Demand Prediction & Route Optimization
+# Smart Bus Demand Prediction and Route Optimisation
 
-An end-to-end bus operations prototype that combines passenger-counting computer vision, machine-learning demand prediction, and route-level bus allocation recommendations.
+A prototype that predicts passenger demand at the stops of a Bengaluru bus route and turns the prediction into a crowding level and a bus-deployment suggestion. Built by **Team Vision** for the **ASTRAVA Hackathon 2025** at Dr. Ambedkar Institute of Technology, Bengaluru (domain: AI for Sustainability and Smart City).
 
-The system is designed around two cooperating processes:
+The prototype covers one route: **Yeshwanthapura (YPR) to Kengeri**, 43 stops.
 
-1. A **FastAPI backend** predicts passenger demand and exposes route status.
-2. A **camera or Streamlit frontend** reports occupancy and visualizes predictions.
+> **Status: working prototype, not a production system.** Read [Limitations](#limitations) before relying on any number it prints.
 
-## Problem and Project Goal
+---
 
-Public transport operators often have limited visibility into how many passengers are waiting at each stop and how crowded buses will become along a route. This can lead to overcrowded buses during peak periods, insufficient service on busy routes, and underused buses when demand is low. These issues make journeys less reliable for passengers and make bus allocation harder for operators.
+## What it does
 
-This project tries to solve that problem by building a prototype that:
+1. **Predicts demand at a stop.** A Random Forest model takes the stop, the time, the day and the recent passenger flow, and returns an expected passenger count.
+2. **Adjusts the prediction with live signals.** Nearby events, recent ticket activity and bus occupancy (from a camera) raise or lower the number using fixed rules (see [How the adjustments work](#how-the-adjustments-work)).
+3. **Serves the result over an API.** A FastAPI service exposes the prediction and a route-status snapshot.
+4. **Shows it on a dashboard.** A Streamlit dashboard (`frontend/`) displays demand by stop and has a simulation page and a bus-camera page.
+5. **Counts passengers from a camera.** `bus_camera.py` detects people in a webcam feed and sends the occupancy to the API.
 
-- counts passengers from a live camera feed,
-- combines camera occupancy with ticketing and route information,
-- predicts passenger demand at upcoming stops,
-- estimates crowd levels and next-hour route demand, and
-- recommends whether the current bus allocation should be increased, reduced, or maintained.
-
-The intended outcome is an operational decision-support tool: instead of reacting only after a bus becomes overcrowded, an operator can use predicted demand and live occupancy to plan bus deployment earlier. The project is a proof of concept rather than a complete production transport-management system; routes are currently configured in code and historical data storage, authentication, and multi-camera tracking would be required for a larger deployment.
-
-## Features
-
-- Random Forest demand prediction using stop, date, time, day, boarding, and deboarding data.
-- Contextual prediction adjustments for:
-  - nearby events,
-  - recent ticket activity,
-  - live camera occupancy.
-- Real-time passenger detection from a webcam using the best available detector:
-  - YOLOv8, when `ultralytics` is installed,
-  - OpenCV DNN SSD,
-  - HOG/SVM fallback.
-- Rolling detection smoothing and non-maximum suppression to reduce duplicate or noisy counts.
-- Route status for configured routes, including:
-  - current stop,
-  - occupancy,
-  - next-hour demand,
-  - crowd level,
-  - current and required buses.
-- Streamlit pages for route simulation and camera monitoring.
-- A lightweight sample backend for demonstrations when the trained model is unavailable.
+---
 
 ## Architecture
 
-```text
-Webcam / camera process ──POST /predict-demand──> FastAPI backend
-                                                        │
-                                                        ├─ demand model
-                                                        ├─ contextual adjustments
-                                                        └─ /routes-status
-                                                               │
-                                                               ▼
-                                                   Streamlit dashboard
+```
+bus_camera.py (webcam -> passenger count)
+        |  HTTP POST
+        v
+FastAPI backend  (backend/api/app.py)
+   |-- feature engineering: 37 features   (backend/predictor/predictor.py)
+   |-- RandomForestRegressor              (model/bus_model.pkl)
+   |-- rule-based adjustments: events, ticket activity, occupancy
+   '-- route snapshot                     (backend/predictor/optimizer.py)
+        |
+        v
+Streamlit dashboard  (frontend/dashboard.py, frontend/pages/)
 ```
 
-## Requirements
+---
 
-- Python 3.9 or later
-- A webcam for camera features
-- Dependencies in [`requirements.txt`](requirements.txt)
-- Optional: `ultralytics` for improved YOLOv8 person detection
+## The model
 
-## Installation
+| | |
+|---|---|
+| Type | `RandomForestRegressor` (scikit-learn) |
+| Inputs | 37 engineered features: time of day (hour, minute, cyclical hour, peak flags), day of week, stop position on the route, boarding and deboarding counts, net and total flow, running totals, lag features and rolling averages |
+| Trees in the repo | **100** (the original model had 500 trees and was 744 MB; the repo keeps a 100-tree subset of it, 28 MB) |
+| Effect of the reduction | On 2,000 sample rows the 100-tree model differs from the 500-tree one by 0.21 passengers on average (the largest difference was 1.9; typical predictions are about 22) |
 
-```bash
-git clone https://github.com/Abd008/Demand-predictor-Route-optimizor.git
-cd Demand-predictor-Route-optimizor
+**What is not documented.** The notebook that trained the model was not kept, so the exact training target, the train/test split and the model's accuracy are **not known** and no accuracy figure is claimed here. Feature importances show that the flow features (`total_flow`, `boarding`, `deboarding`, `net_flow`) carry most of the weight.
 
-python -m venv .venv
+---
 
-# Windows PowerShell
-.venv\Scripts\Activate.ps1
+## Data
 
-# macOS/Linux
-# source .venv/bin/activate
+- The ridership data used by this project was **generated by the team to imitate daily ridership patterns on this route. It is not real BMTC ticket data.**
+- `model/test_data_ypr_kengeri_jan_mar_2025 (2).csv` is a sample of that data: 73,530 rows from 1 January to 31 March 2025, with the columns `date, day, station_name, first_ticket_time, boarding, deboarding`.
+- The full training data and the script that generated it are not included.
 
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-```
+---
 
-For the optional YOLO detector:
+## How the adjustments work
 
-```bash
-pip install ultralytics
-```
+After the model gives a base number, up to three fixed multipliers are applied. They are rules chosen by the team, **not learned from data**.
 
-## Quick Start
+| Signal | Rule |
+|---|---|
+| Nearby event | low x1.05, medium x1.15, high x1.30; a further x1.10 if the event is under 2 km away |
+| Recent ticket activity (last 15 min) | under 5 tickets x0.80; 16 to 30 x1.25; over 30 x1.50; 5 to 15 no change |
+| Bus occupancy (camera) | over 50% x1.10; over 80% x1.35; over 95% x1.60 |
 
-### 1. Start the API
-
-From the repository root:
-
-```bash
-python -m uvicorn backend.api.app:app --reload --host 0.0.0.0 --port 8000
-```
-
-Useful URLs:
-
-- Health check: <http://127.0.0.1:8000/health>
-- Interactive API documentation: <http://127.0.0.1:8000/docs>
-- Route status: <http://127.0.0.1:8000/routes-status>
-
-### 2. Run the Streamlit dashboard
-
-Open another terminal with the virtual environment activated:
-
-```bash
-streamlit run frontend/dashboard.py
-```
-
-The dashboard polls `/routes-status` and displays route summaries, stop-level demand, crowd levels, and bus recommendations. Additional pages are available for route simulation and camera monitoring.
-
-### 3. Run the standalone camera client
-
-```bash
-python bus_camera.py
-```
-
-Common options:
-
-```bash
-python bus_camera.py --station "Majestic Bus Stand"
-python bus_camera.py --camera 1
-python bus_camera.py --capacity 60
-python bus_camera.py --conf 0.30
-python bus_camera.py --api http://192.168.1.100:8000/predict-demand
-```
-
-Press **Q** in the camera window to exit.
-
-The legacy OpenCV monitor can also be started directly:
-
-```bash
-python opencv_bus_monitor.py
-```
+---
 
 ## API
 
-### `GET /health`
+Run it, then open `http://localhost:8000/docs` for the interactive page.
 
-Returns a simple liveness response:
+| Endpoint | Purpose |
+|---|---|
+| `GET /health` | Is the server up, and is the model loaded (`model_loaded`) |
+| `POST /predict-demand` | Prediction for one stop |
+| `GET /routes-status` | Snapshot of the monitored routes (see Limitations) |
+
+If the model file is missing, the prediction endpoints return **503**; they never return made-up numbers.
+
+**Example** (the 100-tree model):
 
 ```json
-{"status": "backend running"}
-```
-
-### `POST /predict-demand`
-
-Required fields:
-
-```json
+POST /predict-demand
 {
   "station_name": "Yeshwanthapura T.T.M.C.",
-  "boarding": 5,
-  "deboarding": 1,
-  "first_ticket_time": "08:15",
-  "day": "Monday",
-  "date": "2026-11-21"
+  "boarding": 5, "deboarding": 1,
+  "first_ticket_time": "08:15", "day": "Monday", "date": "2024-01-01",
+  "ticket_boarding_count": 20,
+  "occupancy_percentage": 75,
+  "events_data": {"has_event": true, "event_popularity": "medium", "distance_km": 1.2}
 }
 ```
 
-Optional real-time fields:
+The model's base prediction was 11.46 passengers; after the event, ticket-activity and occupancy rules the final prediction was 20.
 
-```json
-{
-  "ticket_boarding_count": 12,
-  "occupancy_percentage": 82.0,
-  "events_data": {
-    "has_event": true,
-    "event_popularity": "high",
-    "distance_km": 1.5
-  }
-}
-```
-
-Example response:
-
-```json
-{
-  "stop_name": "Yeshwanthapura T.T.M.C.",
-  "base_prediction": 6.81,
-  "final_prediction": 7,
-  "adjustments": {
-    "event": 0.0,
-    "realtime": 0.0,
-    "opencv": 0.0
-  }
-}
-```
-
-### `GET /routes-status`
-
-Returns a live snapshot for the configured routes, including stop predictions, crowd levels, occupancy, predicted next-hour demand, and required bus counts.
-
-## Sample backend
-
-To run a model-free demo backend on port `8001`:
-
-```bash
-python backend_sample.py
-```
-
-Point the camera client at it:
-
-```bash
-python bus_camera.py --api http://127.0.0.1:8001/predict-demand
-```
-
-The sample backend is intended for local demos and does not replace the ML backend for production use.
+---
 
 ## Project structure
 
-```text
-backend/
-  api/app.py                 FastAPI application and route status endpoint
-  predictor/predictor.py     Feature engineering and demand prediction
-  predictor/optimizer.py     Bus allocation recommendations
-frontend/
-  dashboard.py               Streamlit route dashboard
-  pages/1_simulation.py      Route demand simulation
-  pages/2_bus_camera.py      Streamlit camera monitor
-bus_camera.py                Standalone camera client
-opencv_bus_monitor.py        Alternate OpenCV monitor
-backend_sample.py            Lightweight rule-based API
-model/bus_model.pkl          Serialized prediction model
-model/*.csv                 Test/training data sample
-deploy.prototxt              OpenCV DNN network definition
+```
+.
+|-- backend/
+|   |-- api/app.py                 FastAPI application
+|   '-- predictor/
+|       |-- predictor.py           feature engineering, model loading, adjustments
+|       '-- optimizer.py           route and bus-deployment logic
+|-- frontend/
+|   |-- dashboard.py               Streamlit dashboard
+|   '-- pages/                     simulation and bus-camera pages
+|-- model/
+|   |-- bus_model.pkl              trained model (100 trees)
+|   '-- test_data_...csv           sample data
+|-- bus_camera.py                  passenger counting from a camera
+|-- opencv_bus_monitor.py          camera monitoring helper
+|-- backend_sample.py              small sample backend for the camera
+|-- deploy.prototxt                OpenCV face-detector definition (weights not included)
+|-- DEPLOYMENT_GUIDE.md, QUICKSTART.md, MENTOR_EXPLANATION.md
+'-- requirements.txt
 ```
 
-## Model and fallback behavior
+---
 
-The backend loads `model/bus_model.pkl` once at startup. If the model cannot be loaded, the predictor uses its built-in fallback behavior so the API can still be exercised during development. For reliable predictions, keep the bundled model available and use station names supported by the route data.
+## Run it
 
-Camera detection is similarly fault-tolerant: YOLOv8 is preferred when installed, with OpenCV and HOG-based fallbacks used when it is not.
+Python 3.9 or newer.
 
-## Production notes
+```bash
+pip install -r requirements.txt
 
-- Restrict the backend CORS policy instead of allowing all origins.
-- Put the API behind HTTPS and a reverse proxy when it is publicly reachable.
-- Run the backend with a production server such as Gunicorn with Uvicorn workers.
-- Store historical readings in a database if long-term analytics are required.
-- Configure routes and station data outside the source code for multi-route deployments.
+# 1. Backend
+uvicorn backend.api.app:app --reload        # http://localhost:8000
 
-More detailed operational guidance is available in [`DEPLOYMENT_GUIDE.md`](DEPLOYMENT_GUIDE.md), and the model/vision design is described in [`MENTOR_EXPLANATION.md`](MENTOR_EXPLANATION.md).
+# 2. Dashboard (second terminal)
+streamlit run frontend/dashboard.py         # http://localhost:8501
+```
+
+For the camera module see `QUICKSTART.md`. It tries YOLOv8 first if `ultralytics` is installed, then an OpenCV face detector (the weights file `res10_300x300_ssd_iter_140000.caffemodel` must be downloaded separately), then OpenCV's built-in HOG people detector.
+
+---
+
+## Limitations
+
+- **One route.** The data and model cover only YPR to Kengeri. `/routes-status` also lists "Majestic-Uttarahalli" and "Hebbal-Silk Board", but these are demo entries that reuse YPR to Kengeri stops under other labels.
+- **Simulated state.** In `/routes-status` the "current stop" comes from the minute of the hour, every stop is fed the same boarding and deboarding counts (5 and 2), and the current number of buses is set to one fewer than the required number. Bus capacity is assumed to be 40.
+- **Training and serving differ.** The model was trained with lag, rolling and running-total features. A single API request has no history, so those features are filled with zeros or the row's own values.
+- **No accuracy figure.** See [The model](#the-model).
+- **Synthetic data.** Results say nothing about real BMTC demand.
+- **Rule-based adjustments.** The multipliers are not validated against real events or sensors.
+- **Camera counting is basic.** Single camera, no tracking, so the same person can be counted twice.
+
+---
+
+## Team
+
+Team Vision, Team ID MKY4OKU2:
+ Abhishek Bharadwaj 
+ Aneesh V Hegde
+ Hrishvith C
+ Yashwantha H N 
+ 
+**My contribution** (Abhishek Bharadwaj): set up the repository, wrote documentation, reduced the model from 744 MB to 28 MB, removed the silent random-number fallback, i worked for the basic prototype and then the choices of data and then bus camera idea and its program.
+
+---
+
+## Ideas for next steps
+
+- [ ] Keep the training notebook in the repo and report a proper evaluation (baseline, error metric, time-based split).
+- [ ] Replace the rule-based multipliers with something learned from data.
+- [ ] Use real ticket data for one route.
+- [ ] Add multi-route support with real stop lists.
+- [ ] Add tests for the API.
