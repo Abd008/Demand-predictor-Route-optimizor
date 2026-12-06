@@ -156,11 +156,11 @@ For the camera module see `QUICKSTART.md`. It tries YOLOv8 first if `ultralytics
 
 ## Team
 
-Team Vision, Team ID MKY4OKU2:
- [Abhishek Bharadwaj] 
- [Aneesh V Hegde]
- [Hrishvith C]
- [Yashwantha H N] 
+Team Vision, Team ID MKY4OKU2:\
+ Abhishek Bharadwaj\
+ Aneesh V Hegde\
+ Hrishvith C\
+ Yashwantha H N\ 
  
 **My contribution** (Abhishek Bharadwaj): set up the repository, wrote documentation, reduced the model from 744 MB to 28 MB, removed the silent random-number fallback, i worked for the basic prototype and then the choices of data and then bus camera idea and its program.
 
