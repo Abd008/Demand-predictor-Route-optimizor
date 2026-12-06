@@ -37,3 +37,5 @@ test_model.py
 test_setup.py
 check_api.py
 write_dashboard.py
+model/bus_model_*trees.pkl
+model/bus_model_compressed.pkl
