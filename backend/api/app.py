@@ -33,7 +33,11 @@ _PROJECT_ROOT = Path(__file__).parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from backend.predictor.predictor import load_model, predict_from_raw_input  # noqa: E402
+from backend.predictor.predictor import (  # noqa: E402
+    ModelUnavailableError,
+    load_model,
+    predict_from_raw_input,
+)
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -79,7 +83,7 @@ def _startup():
         logger.info("ML model loaded and ready.")
     else:
         logger.warning(
-            "ML model could not be loaded — predictions will use random fallback."
+            "ML model could not be loaded — prediction endpoints will return 503."
         )
 
 
@@ -148,7 +152,7 @@ class PredictResponse(BaseModel):
 @app.get("/health", tags=["System"])
 def health_check():
     """Liveness check — returns immediately if the server is running."""
-    return {"status": "backend running"}
+    return {"status": "backend running", "model_loaded": _model is not None}
 
 
 @app.post(
@@ -201,6 +205,9 @@ def predict_demand(request: PredictRequest):
         # Missing / invalid input fields
         logger.warning("Bad request: %s", exc)
         raise HTTPException(status_code=422, detail=str(exc))
+    except ModelUnavailableError as exc:
+        logger.error("Model unavailable: %s", exc)
+        raise HTTPException(status_code=503, detail="The prediction model is not available.")
     except Exception as exc:
         # Unexpected prediction error
         logger.error("Prediction error: %s", exc, exc_info=True)
@@ -323,6 +330,9 @@ def routes_status():
     In a production deployment the occupancy figure would be replaced by live
     data from onboard OpenCV sensors pushed to a shared store (Redis / DB).
     """
+    if _model is None:
+        raise HTTPException(status_code=503, detail="The prediction model is not available.")
+
     now      = _datetime.now()
     time_str = now.strftime("%H:%M")
     day      = now.strftime("%A")
@@ -359,8 +369,9 @@ def routes_status():
                     occupancy_percentage=live_occ,
                 )
                 pred = int(res["final_prediction"])
-            except Exception:
-                pred = 15  # safe fallback when model unavailable
+            except Exception as exc:
+                logger.error("routes-status prediction failed for %s: %s", stop, exc)
+                raise HTTPException(status_code=503, detail="Prediction failed.")
             stop_preds.append(pred)
 
         # Next-hour demand = sum of predictions for the next 4 stops from current

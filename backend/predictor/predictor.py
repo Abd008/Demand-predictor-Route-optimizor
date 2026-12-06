@@ -11,7 +11,6 @@ This module serves as the brain of the backend, responsible for:
 
 import io
 import pickle
-import random
 import logging
 import warnings
 from pathlib import Path
@@ -29,6 +28,14 @@ except ImportError:
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+class ModelUnavailableError(RuntimeError):
+    """Raised when the trained model cannot be loaded or used.
+
+    The app used to answer with random numbers in this case, which looks like a
+    real prediction. It now fails loudly instead, so nobody mistakes it for one.
+    """
+
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -270,7 +277,7 @@ def load_model() -> Optional[object]:
     if not MODEL_PATH.exists():
         logger.warning(
             f"Model file not found at {MODEL_PATH}. "
-            "Using fallback random predictions."
+            "Predictions are unavailable until the model file is present."
         )
         return None
 
@@ -295,7 +302,7 @@ def load_model() -> Optional[object]:
         logger.info(f"Model loaded via compat-pickle from {MODEL_PATH}")
         return model
     except Exception as exc:
-        logger.error(f"Error loading model: {exc}. Using fallback random predictions.")
+        logger.error(f"Error loading model: {exc}. Predictions are unavailable.")
         return None
 
 
@@ -314,13 +321,12 @@ def base_prediction(
 
     Returns:
         Base predicted passenger demand as a float.
-        Falls back to a random value (50–200) when the model is unavailable
-        or feature engineering fails.
+
+    Raises:
+        ModelUnavailableError: if the model is missing or the prediction fails.
     """
     if model is None:
-        base = random.uniform(50, 200)
-        logger.debug(f"No model — using fallback base prediction: {base:.1f}")
-        return base
+        raise ModelUnavailableError("The trained model is not loaded.")
 
     try:
         df_raw = pd.DataFrame([raw_input])
@@ -331,8 +337,8 @@ def base_prediction(
         )
         return float(prediction)
     except Exception as exc:
-        logger.warning(f"Model prediction failed: {exc}. Falling back to random.")
-        return random.uniform(50, 200)
+        logger.error(f"Model prediction failed: {exc}")
+        raise ModelUnavailableError(f"Model prediction failed: {exc}") from exc
 
 
 def adjust_with_events(
